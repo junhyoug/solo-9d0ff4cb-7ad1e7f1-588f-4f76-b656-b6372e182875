@@ -8,6 +8,7 @@ LOGDIR="$ROOT/runlogs"
 mkdir -p "$LOGDIR"
 
 action="${1:-status}"
+cd "$ROOT" || exit 1
 
 list_pids() {
   # Match only the real uvicorn interpreter processes, never this shell.

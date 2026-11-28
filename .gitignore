@@ -4,3 +4,6 @@ __pycache__/
 pyuser/
 pylib/
 *.log
+
+# local test downloads
+tmp_downloads/

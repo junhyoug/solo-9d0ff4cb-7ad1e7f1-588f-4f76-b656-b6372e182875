@@ -27,6 +27,9 @@ from dataclasses import dataclass, field
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, Field
+
+from .range_cache import Segment, merge_segment, missing_intervals, read_covered
 
 UPSTREAM_BASE = os.environ.get("UPSTREAM_BASE", "http://origin:8080").rstrip("/")
 HTTP_TIMEOUT = float(os.environ.get("UPSTREAM_TIMEOUT", "30"))
@@ -74,70 +77,8 @@ class FullRepresentation(Exception):
 
 
 # ---------------------------------------------------------------------------
-# Segment helpers
+# Range header parsing
 # ---------------------------------------------------------------------------
-
-@dataclass
-class Segment:
-    start: int
-    end: int  # inclusive
-    data: bytes
-
-
-def merge_segment(segments: list[Segment], start: int, end: int, data: bytes) -> None:
-    """Insert [start, end] with *data* and merge overlapping/adjacent pieces."""
-    segments.append(Segment(start, end, data))
-    segments.sort(key=lambda s: s.start)
-    merged: list[Segment] = []
-    for seg in segments:
-        if not merged or seg.start > merged[-1].end + 1:
-            merged.append(Segment(seg.start, seg.end, seg.data))
-            continue
-        last = merged[-1]
-        if seg.end <= last.end:
-            continue  # fully contained; ETag equality makes bytes identical
-        overlap = max(0, last.end - seg.start + 1)
-        last.data = last.data + seg.data[overlap:]
-        last.end = seg.end
-    segments[:] = merged
-
-
-def missing_intervals(segments: list[Segment], start: int, end: int) -> list[tuple[int, int]]:
-    """Subtract cached segments from [start, end]; return uncovered pieces."""
-    cur = start
-    out: list[tuple[int, int]] = []
-    for seg in segments:
-        if seg.end < cur:
-            continue
-        if seg.start > cur:
-            out.append((cur, min(seg.start - 1, end)))
-        cur = max(cur, seg.end + 1)
-        if cur > end:
-            break
-    if cur <= end:
-        out.append((cur, end))
-    return out
-
-
-def read_covered(segments: list[Segment], start: int, end: int) -> bytes:
-    """Read [start, end] which must be fully covered by *segments*."""
-    parts: list[bytes] = []
-    cur = start
-    for seg in segments:
-        if seg.end < cur:
-            continue
-        if seg.start > cur:
-            raise RuntimeError(f"gap at {cur}; segment {seg.start}-{seg.end}")
-        offset = cur - seg.start
-        take = min(seg.end, end) - cur + 1
-        parts.append(seg.data[offset:offset + take])
-        cur += take
-        if cur > end:
-            break
-    if cur <= end:
-        raise RuntimeError(f"range {start}-{end} not fully covered")
-    return b"".join(parts)
-
 
 # Range parse outcomes:
 #   ("ok", (start, end)) / ("bad", None) / ("unsatisfiable", None)
@@ -316,6 +257,16 @@ class ProxyCache:
         # In-flight fills keep their own futures/results; drop stale result
         # payloads so a later identical fill starts from an empty cache.
         self._inflight_results.clear()
+
+    def invalidate(self, path: str, etag: str) -> None:
+        """Drop one pinned version (e.g. after a failed entry verification)."""
+        bucket = self._entries.get(path)
+        if not bucket or etag not in bucket:
+            return
+        victim = bucket.pop(etag)
+        self.total_bytes -= victim.cached_bytes
+        if not bucket:
+            del self._entries[path]
 
 
 CACHE = ProxyCache()
@@ -622,6 +573,80 @@ async def cache_snapshot():
 async def cache_clear():
     CACHE.clear()
     return {"cleared": True}
+
+
+# ---------------------------------------------------------------------------
+# Diagnostic ZIP pickup API
+# ---------------------------------------------------------------------------
+
+class ZipPickRequest(BaseModel):
+    # Origin path of the source archive, e.g. /zips/diagnostic.zip.
+    path: str = Field(min_length=1, max_length=2048)
+    # In-archive member names; paths inside the ZIP are preserved verbatim.
+    members: list[str] = Field(min_length=1, max_length=1024)
+
+
+@app.post("/zip/pick")
+async def zip_pick(payload: ZipPickRequest):
+    # Imported lazily so the generic proxy module stays importable without
+    # the picker and the dependency direction is range_cache <- picker.
+    from .zip_picker import ZipPickError, pick_from_archive
+
+    source_path = payload.path if payload.path.startswith("/") else "/" + payload.path
+    if "?" in source_path or "#" in source_path or ".." in source_path.split("/"):
+        return JSONResponse(
+            {"detail": "invalid source path", "reason": "invalid_path"},
+            status_code=400)
+    members = [m for m in payload.members if m]
+    if len(members) != len(payload.members) or not members:
+        return JSONResponse(
+            {"detail": "members must be non-empty strings",
+             "reason": "empty_selection"}, status_code=400)
+
+    def log_event(kind: str, **kw):
+        # Operational trace in the proxy log; no client-visible side effect.
+        detail = " ".join(f"{k}={v}" for k, v in sorted(kw.items()))
+        print(f"[zip-pick] {source_path} {kind} {detail}", flush=True)
+
+    try:
+        archive, meta = await pick_from_archive(
+            CACHE, CLIENT, UPSTREAM_BASE, source_path, members,
+            head_metadata=fetch_metadata, log=log_event)
+    except ZipPickError as exc:
+        # Verification failures mean cached bytes of this version cannot be
+        # trusted: drop the whole pinned version before answering.
+        integrity_reasons = {
+            "entry_crc_failed", "entry_inflation_failed",
+            "entry_size_mismatch", "bad_local_header",
+            "bad_central_directory", "bad_directory_layout",
+            "bad_extra_field", "not_a_zip", "entry_outside_archive",
+            "bad_content_range", "output_self_check_failed",
+        }
+        if exc.reason in integrity_reasons:
+            # Drop every cached version of this path: the bytes failed
+            # verification and must not be served again from cache.
+            bucket = CACHE._entries.get(source_path)  # noqa: SLF001
+            if bucket:
+                for version_etag in list(bucket):
+                    CACHE.invalidate(source_path, version_etag)
+        return JSONResponse(
+            {"detail": exc.detail, "reason": exc.reason,
+             "source_path": source_path},
+            status_code=exc.status)
+    except UpstreamError as exc:
+        return error_response(exc)
+
+    headers = {
+        "Content-Type": "application/zip",
+        "Content-Length": str(len(archive)),
+        "Content-Disposition": 'attachment; filename="picked.zip"',
+        "X-Source-ETag": meta["etag"],
+        "X-Source-Path": source_path,
+        "X-Extracted-Bytes": str(meta["extracted_bytes"]),
+        "X-Upstream-Range-Requests": str(meta["fills"]),
+        "X-Cache-Hits": str(meta["hits"]),
+    }
+    return Response(content=archive, status_code=200, headers=headers)
 
 
 @app.api_route("/{path:path}", methods=["GET", "HEAD"])
